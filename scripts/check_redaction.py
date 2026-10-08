@@ -1,0 +1,267 @@
+#!/usr/bin/env python3
+"""
+Canary self-test of the skill (no network, no GCP). Exit 0 = PASS, 1 = FAIL.
+
+Plants fake secrets / PII into every leak channel and checks that none reaches the output:
+  log message, nested extra (dict + list), exception traceback, an httpx-style URL log with ?key=,
+  @trace_tool arguments next to a ToolContext-like object, tool result, async tool, tool error,
+  a uvicorn access line (uvicorn installs its own handlers with propagate=False), and a span created by a plain
+  tracer (what FastAPI auto-instrumentation does: http.url / url.query with ?key=, exception events, status).
+Also checks: extra fields kept, trace fields present and valid, async span duration is real, a child of a remote
+"not sampled" parent (Cloud Run) is still exported, respect_upstream_sampling restores the plain ParentBased
+sampler, the redacting exporter forwards force_flush/shutdown.
+
+Usage: python scripts/check_redaction.py      (needs opentelemetry-sdk)
+Env:   SKILL_REFERENCES_DIR=<dir>  run the same checks against another copy of references/ (default: ../references)
+"""
+import asyncio
+import io
+import json
+import logging
+import os
+import sys
+from pathlib import Path
+
+sys.path.insert(0, os.environ.get("SKILL_REFERENCES_DIR") or str(Path(__file__).resolve().parent.parent / "references"))
+os.environ.setdefault("GOOGLE_CLOUD_PROJECT", "canary-project")
+os.environ["CANARY_WEBHOOK_SECRET"] = "whsec_Zq81mVx0c2Lr7Tn5"  # no known format: caught by exact-value env masking
+
+from opentelemetry import trace  # noqa: E402
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter  # noqa: E402
+from opentelemetry.trace import NonRecordingSpan, SpanContext, SpanKind, TraceFlags  # noqa: E402
+from opentelemetry.trace.status import Status, StatusCode  # noqa: E402
+
+import json_logging as gjf  # noqa: E402
+import otel_setup  # noqa: E402
+from otel_setup import setup_tracing  # noqa: E402
+from tracer_tool_decorator import trace_tool  # noqa: E402
+
+CANARIES = {
+    "google_api_key": "AIzaSyD" + "Q" * 32,
+    "telegram_token": "123456789:" + "AAH" + "x" * 32,
+    "jwt": "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJjYW5hcnkifQ.c2lnbmF0dXJlLWNhbmFyeQ",
+    "db_password": "Pg-Canary-Pass-42",
+    "private_key_body": "MIIEvQIBADANBgkqhkiG9w0BAQEFAASC",
+    "openai_key": "sk-proj-" + "c" * 24,
+    "webhook_secret": "whsec_Zq81mVx0c2Lr7Tn5",
+    "tool_token": "tok_live_CANARY_7f6e5d4c3b2a",
+    "email": "jane.canary@example.com",
+    "card": "4111 1111 1111 1111",
+    "phone": "+49 151 23456789",
+}
+PEM = f"-----BEGIN PRIVATE KEY-----\n{CANARIES['private_key_body']}\n-----END PRIVATE KEY-----"
+OPAQUE_QUERY_KEY = "q7Zp-opaque-query-3Xw9"      # no known format: only the `key=` query rule can catch it
+OPAQUE_HEADER = "hdr-opaque-value-8Kd2Lm4"       # no known format: only the sensitive attribute NAME can catch it
+SERVER_LOGGERS = ("uvicorn", "uvicorn.error", "uvicorn.access", "gunicorn", "gunicorn.error", "gunicorn.access")
+
+
+class FakeToolContext:
+    def __init__(self):
+        self.state = {"user:email": CANARIES["email"], "api_token": CANARIES["tool_token"]}
+
+    def __repr__(self):
+        return f"FakeToolContext(state={self.state})"
+
+
+@trace_tool(log_args={"city"})
+def sync_tool(city: str, api_key: str, tool_context=None):
+    return [{"name": "Item", "token": CANARIES["tool_token"], "link": f"https://x/item?ref=1&key={CANARIES['google_api_key']}"}]
+
+
+@trace_tool(log_args={"city"}, log_result=True)
+async def async_tool(city: str, tool_context=None):
+    await asyncio.sleep(0.2)
+    return {"city": city, "contact": CANARIES["email"], "access_token": CANARIES["tool_token"]}
+
+
+@trace_tool
+def failing_tool(dsn: str):
+    raise ConnectionError(f"cannot connect {dsn}")
+
+
+class RecordingExporter:
+    """Minimal SpanExporter stand-in: remembers what the wrapper forwards."""
+
+    def __init__(self):
+        self.calls = []
+
+    def export(self, spans):
+        self.calls.append("export")
+        return 0
+
+    def force_flush(self, timeout_millis=30000):
+        self.calls.append(("force_flush", timeout_millis))
+        return True
+
+    def shutdown(self):
+        self.calls.append("shutdown")
+
+
+def simulate_uvicorn(old_stream):
+    """uvicorn configures these loggers with its own handler and propagate=False BEFORE the app module is imported."""
+    for name in SERVER_LOGGERS:
+        lg = logging.getLogger(name)
+        lg.handlers = [logging.StreamHandler(old_stream)]  # the real one writes to sys.stderr; captured here
+        lg.propagate = False
+        lg.setLevel(logging.INFO)
+
+
+def main() -> int:
+    results = []
+
+    def check(name, ok, detail=""):
+        results.append(ok)
+        print(f"{'PASS' if ok else 'FAIL'} {name}{(' - ' + detail) if detail else ''}")
+
+    exporter = InMemorySpanExporter()
+    setup_tracing("canary-service", exporter=exporter)
+    old_handler_buf = io.StringIO()  # stands in for uvicorn's own stderr handler
+    simulate_uvicorn(old_handler_buf)
+    buf = io.StringIO()
+    root = gjf.setup_logging(service_name="canary-service", json_mode=True, profile="gcp")
+    root.handlers[0].stream = buf
+    log = logging.getLogger("canary")
+    tracer = trace.get_tracer("canary")
+    google = CANARIES["google_api_key"]
+
+    with tracer.start_as_current_span("canary.root") as root_span:
+        trace_id = f"{root_span.get_span_context().trace_id:032x}"
+        log.info("extra probe", extra={"session_id": "s-1", "user": {"emails": [CANARIES["email"]],
+                                                                       "api_key": CANARIES["google_api_key"]}})
+        log.info(f"tg {CANARIES['telegram_token']} jwt {CANARIES['jwt']} oa {CANARIES['openai_key']} "
+                 f"wh {CANARIES['webhook_secret']} card {CANARIES['card']} phone {CANARIES['phone']}")
+        try:
+            raise RuntimeError(f"db postgresql://app:{CANARIES['db_password']}@10.0.0.5/db\n{PEM}")
+        except RuntimeError:
+            log.exception("connection failed")
+        logging.getLogger("httpx").warning(
+            f'HTTP Request: GET https://translation.googleapis.com/language/translate/v2?q=x&key={CANARIES["google_api_key"]} "HTTP/1.1 200 OK"')
+        sync_tool("Alpha", api_key=CANARIES["google_api_key"], tool_context=FakeToolContext())
+        asyncio.run(async_tool(city="Alpha", tool_context=FakeToolContext()))
+        try:
+            failing_tool(dsn=f"postgresql://app:{CANARIES['db_password']}@db/x")
+        except ConnectionError:
+            pass
+        # uvicorn access line, formatted the way uvicorn does it (args, not an f-string)
+        logging.getLogger("uvicorn.access").info('%s - "%s %s HTTP/%s" %d', "127.0.0.1:5000", "GET",
+                                                 f"/health?key={google}", "1.1", 200)
+
+    # span made by a plain tracer: what FastAPI/httpx auto-instrumentation writes (never goes through @trace_tool)
+    with tracer.start_as_current_span("GET /health", kind=SpanKind.SERVER) as http_span:
+        http_span.set_attribute("http.url", f"https://svc-abc.a.run.app/health?key={google}")
+        http_span.set_attribute("http.target", f"/health?key={google}")
+        http_span.set_attribute("url.query", f"key={OPAQUE_QUERY_KEY}")
+        http_span.set_attribute("http.request.header.authorization", OPAQUE_HEADER)
+        http_span.set_attribute("demo.redirects", [f"https://svc-abc.a.run.app/r?key={google}", "https://plain.example/"])
+        http_span.record_exception(ValueError(f"upstream rejected key={google}"))
+        http_span.set_status(Status(StatusCode.ERROR, f"upstream rejected key={google}"))
+
+    # child of a REMOTE parent whose sampled flag is 0: this is what Cloud Run sends for most requests
+    remote_trace_id, remote_span_id = int("0af7651916cd43dd8448eb211c80319c", 16), int("b7ad6b7169203331", 16)
+    remote_parent = SpanContext(trace_id=remote_trace_id, span_id=remote_span_id, is_remote=True,
+                                trace_flags=TraceFlags(TraceFlags.DEFAULT))
+    with tracer.start_as_current_span("canary.unsampled_remote_child",
+                                      context=trace.set_span_in_context(NonRecordingSpan(remote_parent))):
+        pass
+
+    logs = buf.getvalue()
+    spans = exporter.get_finished_spans()
+    span_blob = json.dumps([{"name": s.name, "attrs": dict(s.attributes or {}), "status": s.status.description,
+                             "events": [dict(e.attributes or {}) for e in s.events]} for s in spans],
+                           ensure_ascii=False, default=str)
+
+    for cname, value in CANARIES.items():
+        variants = {value, value.replace(" ", "")}
+        in_logs = any(v in logs for v in variants)
+        in_spans = any(v in span_blob for v in variants)
+        check(f"canary {cname} masked", not in_logs and not in_spans,
+              ("in logs " if in_logs else "") + ("in spans" if in_spans else ""))
+
+    lines = [json.loads(l) for l in logs.splitlines() if l.strip()]
+    extra = next((l for l in lines if l.get("message") == "extra probe"), {})
+    check("extra fields kept", extra.get("session_id") == "s-1")
+    traced = [l for l in lines if l.get("logging.googleapis.com/trace") == f"projects/canary-project/traces/{trace_id}"]
+    check("trace correlation on every line", len(traced) == len(lines), f"{len(traced)}/{len(lines)}")
+    async_span = next((s for s in spans if s.name == "execute_tool async_tool"), None)
+    dur = (async_span.end_time - async_span.start_time) / 1e6 if async_span else 0
+    check("async tool span duration >= 150 ms", dur >= 150, f"{dur:.0f} ms")
+    fail_span = next((s for s in spans if s.name == "execute_tool failing_tool"), None)
+    check("tool error recorded", bool(fail_span and fail_span.status.status_code.name == "ERROR"))
+
+    # --- uvicorn / gunicorn loggers must be re-routed through the root formatter ------------------------------
+    access = next((l for l in lines if l.get("logger") == "uvicorn.access"), None)
+    not_routed = [n for n in SERVER_LOGGERS if logging.getLogger(n).handlers or not logging.getLogger(n).propagate]
+    problems = []
+    if not_routed:
+        problems.append("not re-routed: " + ", ".join(not_routed))
+    if old_handler_buf.getvalue():
+        problems.append("access line went to the server's own handler (unmasked, plain text)")
+    if access is None:
+        problems.append("access line missing from the JSON output")
+    else:
+        if google in json.dumps(access) or "[REDACTED" not in access.get("message", ""):
+            problems.append("access line not masked")
+        if access.get("logging.googleapis.com/trace") != f"projects/canary-project/traces/{trace_id}":
+            problems.append("access line has no trace field")
+    check("uvicorn/gunicorn loggers re-routed through the JSON formatter", not problems, "; ".join(problems))
+
+    # --- auto-instrumentation span attributes ------------------------------------------------------------------
+    http = next((s for s in spans if s.name == "GET /health"), None)
+    problems = []
+    if http is None:
+        problems.append("span not exported")
+    else:
+        blob = json.dumps({"attrs": dict(http.attributes or {}), "status": http.status.description,
+                           "events": [dict(e.attributes or {}) for e in http.events]}, default=str)
+        for what, secret in (("google key", google), ("opaque url.query key", OPAQUE_QUERY_KEY),
+                             ("opaque authorization header", OPAQUE_HEADER)):
+            if secret in blob:
+                problems.append(f"{what} leaked")
+        if not str(http.attributes.get("http.url", "")).startswith("https://svc-abc.a.run.app/health?key="):
+            problems.append("http.url lost its structure (host/path must stay readable)")
+        if not any(e.name == "exception" for e in http.events):
+            problems.append("exception event missing")
+    check("auto-instrumentation span attributes, events and status masked before export", not problems,
+          "; ".join(problems))
+
+    # --- sampling: Cloud Run's "not sampled" flag must not hide the request ---------------------------------------
+    child = next((s for s in spans if s.name == "canary.unsampled_remote_child"), None)
+    ok = bool(child and child.context.trace_id == remote_trace_id and child.parent is not None
+              and child.parent.span_id == remote_span_id)
+    check("child of a remote not-sampled parent is exported (sample_ratio=1.0)", ok,
+          "" if ok else "span missing: the sampler follows the upstream 'not sampled' flag")
+
+    # respect_upstream_sampling=True must bring the old behavior back (opt-in)
+    try:
+        from opentelemetry.sdk.trace.sampling import Decision
+        parent_ctx = trace.set_span_in_context(NonRecordingSpan(remote_parent))
+
+        def decision(sampler):
+            return sampler.should_sample(parent_ctx, 0x1234567890abcdef1234567890abcdef, "probe").decision
+
+        default_ok = decision(otel_setup.build_sampler(1.0)) == Decision.RECORD_AND_SAMPLE
+        strict_ok = decision(otel_setup.build_sampler(1.0, respect_upstream_sampling=True)) == Decision.DROP
+        check("respect_upstream_sampling=True follows the upstream flag again", default_ok and strict_ok,
+              f"default_samples={default_ok} strict_drops={strict_ok}")
+    except Exception as exc:  # noqa: BLE001
+        check("respect_upstream_sampling=True follows the upstream flag again", False, type(exc).__name__)
+
+    # --- the redacting exporter is a transparent wrapper ------------------------------------------------------------
+    try:
+        recorder = RecordingExporter()
+        wrapper = otel_setup.make_redacting_exporter(recorder)
+        wrapper.force_flush(1234)
+        wrapper.shutdown()
+        forwarded = ("force_flush", 1234) in recorder.calls and "shutdown" in recorder.calls
+        check("redacting exporter forwards force_flush and shutdown",
+              forwarded and otel_setup.make_redacting_exporter(wrapper) is wrapper, str(recorder.calls))
+    except Exception as exc:  # noqa: BLE001
+        check("redacting exporter forwards force_flush and shutdown", False, type(exc).__name__)
+
+    ok = all(results)
+    print("RESULT:", "PASS" if ok else "FAIL")
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

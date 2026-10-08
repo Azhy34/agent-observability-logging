@@ -1,0 +1,76 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  core:
+    name: core self-tests (Python ${{ matrix.python }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.10", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: pip install opentelemetry-api opentelemetry-sdk
+      - name: Audit core (events, order, privacy, invariants, log profiles)
+        run: python scripts/check_audit.py
+      - name: Redaction (canary secrets must not reach logs or spans)
+        run: python scripts/check_redaction.py
+      - name: Modules import both flat and as a package
+        run: |
+          mkdir -p /tmp/proj/myapp/observability
+          cp references/*.py /tmp/proj/myapp/observability/
+          rm /tmp/proj/myapp/observability/adk_audit_plugin.py
+          touch /tmp/proj/myapp/__init__.py /tmp/proj/myapp/observability/__init__.py
+          cd /tmp/proj
+          python -c "from myapp.observability import agent_events, invariants, json_logging, otel_setup, tracer_tool_decorator, redaction; print('package import ok')"
+          cd "$GITHUB_WORKSPACE/references"
+          python -c "import agent_events, invariants, json_logging, otel_setup, tracer_tool_decorator, redaction; print('flat import ok')"
+
+  adk:
+    name: Google ADK adapter (offline, fake model)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install google-adk
+      - run: python scripts/check_adk_adapter.py
+
+  otlp:
+    name: OTLP profile (local receiver)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install opentelemetry-sdk opentelemetry-exporter-otlp-proto-http
+      - run: python scripts/check_otlp_profile.py
+
+  lint:
+    name: shellcheck and skill frontmatter
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: shellcheck
+        run: shellcheck scripts/*.sh
+      - name: SKILL.md frontmatter
+        run: |
+          python - <<'EOF'
+          import re
+          text = open("SKILL.md", encoding="utf-8").read()
+          front = text.split("---")[1]
+          name = re.search(r"^name:\s*(\S+)", front, re.M).group(1)
+          desc = " ".join(l.strip() for l in re.search(r"description: >-\n((?:  .*\n)+)", front).group(1).splitlines())
+          assert name == "agent-observability-logging", name
+          assert len(desc) <= 1024, len(desc)
+          print(f"frontmatter ok: name={name}, description={len(desc)} chars")
+          EOF

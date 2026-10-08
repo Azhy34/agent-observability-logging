@@ -1,0 +1,9 @@
+# Runtime for references/*.py (Python 3.10+)
+opentelemetry-api>=1.24
+opentelemetry-sdk>=1.24
+# Export spans: Cloud Trace (profile "gcp") or any OTLP backend (profile "otlp"); install only what you use
+# opentelemetry-exporter-gcp-trace>=1.6
+# opentelemetry-exporter-otlp-proto-http>=1.24
+# Google ADK adapter (references/adk_audit_plugin.py) additionally needs: google-adk
+# Optional: continue the incoming traceparent / X-Cloud-Trace-Context of Cloud Run requests in FastAPI
+# opentelemetry-instrumentation-fastapi
