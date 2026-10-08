@@ -49,9 +49,10 @@ Things that are good to know:
 - Failed runs need a google-adk with on_run_error_callback and on_agent_error_callback (2.5.0 has them, 2.3.0 does not).
   Without them ADK never reports a failed run: its turn stays open and is ended (turn_end with abandoned=true) when the
   next run starts, see the last point.
-- Consume the event stream of Runner.run_async to the end, or close it with contextlib.aclosing(). A stream that is
-  closed early never reaches after_run on the classic runtime (a root agent that is not an LlmAgent). The plugin ends
-  that turn (turn_end with abandoned=true) when the next run starts in the same task. On the LlmAgent runtime a stream
+- Consume the event stream of Runner.run_async to the end, or close it with contextlib.aclosing(). With google-adk
+  2.5.0 a stream that is closed early never reaches after_run on the classic runtime (a root agent that is not an
+  LlmAgent): the plugin ends that turn (turn_end with abandoned=true) when the next run starts in the same task.
+  google-adk 2.11.0 calls after_run itself in that case: the turn ends normally, without the mark. On the LlmAgent runtime a stream
   that is dropped without being closed is finished later by the garbage collector, in a copy of the context: its
   turn_end is written, and the core marks the turn as ended, so the next run in the same task starts a new turn.
 """

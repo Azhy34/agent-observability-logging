@@ -532,8 +532,11 @@ def main() -> int:
     check("a stream closed early (classic runtime): its turn is ended when the next run starts, which gets its own turn",
           gone.errors == [] and len(gone.turns()) == 2 and paired(gone.events) == []
           and all(one_start_one_end(gone, t) for t in gone.turns()), Counter(e["event"] for e in gone.events))
-    check("the ended turn is marked abandoned and its open agent is closed as incomplete; the next turn is normal",
-          ends.get(first, {}).get("abandoned") is True and "abandoned" not in ends.get(second, {"abandoned": 1})
+    # google-adk 2.5.0 never calls after_run for a stream closed early on the classic runtime: the plugin ends that turn at the
+    # next run and marks it abandoned=true. google-adk 2.11.0 calls after_run itself: the turn ends normally, no mark.
+    check("the early-closed turn is ended (marked abandoned where ADK never calls after_run) and its open agent is closed as "
+          "incomplete; the next turn is normal",
+          first in ends and ends[first].get("abandoned") in (True, None) and "abandoned" not in ends.get(second, {"abandoned": 1})
           and any(e["agent"] == "echo" and e["status"] == "incomplete" for e in gone.by_turn(first) if e["event"] == "agent_end")
           and [e["seq"] for e in gone.by_turn(second)] == list(range(1, len(gone.by_turn(second)) + 1)))
 

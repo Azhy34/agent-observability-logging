@@ -34,14 +34,18 @@ jobs:
           python -c "import agent_events, invariants, json_logging, otel_setup, tracer_tool_decorator, redaction; print('flat import ok')"
 
   adk:
-    name: Google ADK adapter (offline, fake model)
+    name: Google ADK adapter (${{ matrix.adk }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        adk: ["google-adk==2.5.0", "google-adk"]   # the version the adapter was written against, and the latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install google-adk
+      - run: pip install "${{ matrix.adk }}"
       - run: python scripts/check_adk_adapter.py
 
   otlp:
