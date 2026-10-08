@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Report a secret leak privately
+    url: https://github.com/Azhy34/agent-observability-logging/security/advisories/new
+    about: A secret or personal data that gets past the redaction. Please do not open a public issue for it.

@@ -1,0 +1,29 @@
+name: Adapter for another framework
+description: Ask for, or offer to build, an adapter for LangGraph, OpenAI Agents SDK, CrewAI or another agent framework.
+labels: [adapter]
+body:
+  - type: input
+    id: framework
+    attributes:
+      label: Framework and version
+      placeholder: LangGraph 0.x
+    validations:
+      required: true
+  - type: textarea
+    id: hooks
+    attributes:
+      label: Hooks or callbacks the framework offers
+      description: Which hooks fire for agent runs, model calls and tool calls? Links to the framework docs help.
+  - type: textarea
+    id: independent-source
+    attributes:
+      label: Independent source to compare with
+      description: |
+        An adapter is tested by comparing its number of events with something the framework records itself
+        (its own spans, callbacks, or the call count of a fake model). What would that be here?
+  - type: checkboxes
+    id: build
+    attributes:
+      label: Contribution
+      options:
+        - label: I would like to build this adapter (see CONTRIBUTING.md)

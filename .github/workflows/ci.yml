@@ -22,6 +22,12 @@ jobs:
         run: python scripts/check_audit.py
       - name: Redaction (canary secrets must not reach logs or spans)
         run: python scripts/check_redaction.py
+      - name: Quickstart (the README example runs and shows exactly 1 violation)
+        run: |
+          python examples/quickstart.py > /tmp/quickstart.log
+          python scripts/validate_log_line.py --require-trace < /tmp/quickstart.log
+          python scripts/turn_timeline.py /tmp/quickstart.log
+          test "$(grep -c '"event": "invariant_violation"' /tmp/quickstart.log)" -eq 1
       - name: Modules import both flat and as a package
         run: |
           mkdir -p /tmp/proj/myapp/observability
