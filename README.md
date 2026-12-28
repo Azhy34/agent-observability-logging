@@ -1,15 +1,24 @@
-# agent-observability-logging
+# AI agent observability and secure Python logging
 
-**Know what your AI agents actually did.**
+**See every step your AI agents take, without API keys and tokens in the logs.**
 
-A deterministic audit log and invariant checks for multi-agent systems: a Google ADK plugin, context managers for any
-Python agent loop, OpenTelemetry trace ids on every line, and secret and PII redaction before anything is written.
-Ships as plain Python modules and as an [Agent Skill](https://docs.claude.com/en/docs/claude-code/skills).
+- **Audit log and tracing for AI agents:** one JSON event per model call, tool call and reply, with OpenTelemetry trace
+  ids and rules that flag a skipped step. Google ADK plugin, or context managers for any Python agent loop.
+- **Secret and PII masking for Python logging:** API keys, bot tokens, webhook URLs, passwords and personal data are
+  masked in log lines, tracebacks, uncaught exceptions and OpenTelemetry spans.
+
+Plain Python modules, also usable as an [Agent Skill](https://docs.claude.com/en/docs/claude-code/skills) for coding
+agents. You can use the logging part without any agent.
+
+Jump to: [mask secrets in Python logs](#mask-secrets-in-python-logs) ·
+[try it in 60 seconds](#try-it-in-60-seconds) · [Google ADK and other agents](#add-it-to-your-agent) · [FAQ](#faq)
 
 [![ci](https://github.com/Azhy34/agent-observability-logging/actions/workflows/ci.yml/badge.svg)](https://github.com/Azhy34/agent-observability-logging/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 ![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue)
 ![google-adk tested](https://img.shields.io/badge/google--adk%20tested-2.5.0%20%7C%20latest-4285F4)
+
+## What an agent audit log looks like
 
 The prompt said "always check the budget". The log shows the planner did not, and a rule flags it:
 
@@ -34,6 +43,37 @@ turn 8d02c2d885cb4472  session=s-2  duration=354.8ms  agents=2  llm=2  tools=1  
 
 This is the real output of [`examples/quickstart.py`](examples/quickstart.py) piped into `scripts/turn_timeline.py`.
 Every line is a JSON event written by code, not by the model.
+
+## Mask secrets in Python logs
+
+Some APIs want the secret inside the URL. When a request fails, the HTTP library puts that URL into the error text, and
+an ordinary `logger.warning(f"send failed: {exc}")` writes the secret to disk. Keeping the token in an environment
+variable or a secret manager does not prevent this: the leak happens after the program has read it.
+
+```text
+before  send failed: HTTPSConnectionPool(host='api.telegram.org', port=443): Max retries exceeded with url: /bot<YOUR REAL TOKEN>/sendMessage
+after   send failed: HTTPSConnectionPool(host='api.telegram.org', port=443): Max retries exceeded with url: /bot[REDACTED_TELEGRAM_BOT_TOKEN]/sendMessage
+```
+
+```python
+from json_logging import setup_logging
+from redaction import register_secret_values
+
+setup_logging(service_name="my-bot")      # masks your logs, library logs, tracebacks and uncaught exceptions
+register_secret_values(BOT_TOKEN=token)   # only for secrets that are not in an environment variable
+```
+
+| Where the secret travels | Example | Masked |
+| --- | --- | --- |
+| URL path | Telegram bot token, Slack webhook, Discord webhook | yes, by pattern |
+| Query string | `?key=`, `?token=`, `?api_key=` | yes, by parameter name |
+| Connection string | `postgresql://user:PASSWORD@host/db` | yes |
+| Header text in a log line | `Authorization: Bearer ...` | yes |
+| Your own format | an opaque key | yes, if it is in an env variable named like `*_KEY`, `*_TOKEN`, `*SECRET*`, or registered |
+| `print()`, platform and proxy request logs | Cloud Run request log, nginx access log | no, see [Limits](#limits) |
+
+The same bug has been reported elsewhere, for example in the OpenClaw advisory
+[Telegram bot token exposure via logs](https://github.com/openclaw/openclaw/security/advisories/GHSA-chf7-jq6g-qrwv).
 
 ## Why this exists
 
@@ -193,6 +233,29 @@ references/               agent_events.py, invariants.py, adk_audit_plugin.py, r
 scripts/                  check_audit.py, check_redaction.py, check_adk_adapter.py, check_otlp_profile.py,
                           validate_log_line.py, turn_timeline.py, create_gcp_logs_metric.sh, vegeta_stress_test.sh
 ```
+
+## FAQ
+
+**How do I stop API keys from appearing in Python logs?**
+Call `setup_logging()` once at startup, so that every log line goes through one filter. In error handlers log
+`type(exc).__name__` and not the text of the exception. Send keys in headers when the API allows it.
+
+**My token was already in a log. What now?**
+Revoke it and issue a new one. Deleting the log lines is not enough, because you don't know who has read them.
+
+**Does Google ADK write prompts and tool results into traces?**
+By default yes, in the versions tested here. Call `apply_prod_privacy_defaults()` in production. Spans exported through
+`setup_tracing()` are masked as well.
+
+**How do I trace a multi-agent system?**
+`setup_tracing()` sends spans to Cloud Trace or to any OTLP backend, and the audit log adds one event per step with the
+same trace id. `scripts/turn_timeline.py` prints the timeline of a turn.
+
+**Can I use only the logging part, without agents?**
+Yes. Copy `references/json_logging.py`, `references/redaction.py` and `references/otel_setup.py` into your project.
+
+**Do I need Google Cloud?**
+No. The default output is plain JSON lines for Loki, ELK, Datadog or CloudWatch. Google Cloud is an optional profile.
 
 ## Contributing and security
 
