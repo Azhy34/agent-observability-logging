@@ -1,14 +1,18 @@
-# AI agent observability and secure Python logging
+# Mask secrets in Python logs and trace your AI agents
 
-**See every step your AI agents take, without API keys and tokens in the logs.**
+**Stop API keys, tokens and passwords from leaking into your logs, and see every step your AI agent takes.**
 
-- **Audit log and tracing for AI agents:** one JSON event per model call, tool call and reply, with OpenTelemetry trace
-  ids and rules that flag a skipped step. Google ADK plugin, or context managers for any Python agent loop.
-- **Secret and PII masking for Python logging:** API keys, bot tokens, webhook URLs, passwords and personal data are
-  masked in log lines, tracebacks, uncaught exceptions and OpenTelemetry spans.
+**Use this when:**
 
-Plain Python modules, also usable as an [Agent Skill](https://docs.claude.com/en/docs/claude-code/skills) for coding
-agents. You can use the logging part without any agent.
+- your Telegram bot token, API key or webhook URL shows up in Python logs
+- a traceback or a failed request prints a password or a secret URL
+- your OpenTelemetry traces contain keys, prompts or personal data
+- you can't tell which step your AI agent skipped, or which agent answered
+- you need logging and tracing for Google ADK agents, or an audit log for your own agent loop
+
+**What you get:** one `setup_logging()` call that masks secrets and personal data in log lines, tracebacks and uncaught
+exceptions, and an audit log with one JSON event per model call, tool call and reply. Plain Python modules, also usable
+as an [Agent Skill](https://docs.claude.com/en/docs/claude-code/skills). The logging part works without any agent.
 
 Jump to: [mask secrets in Python logs](#mask-secrets-in-python-logs) ·
 [try it in 60 seconds](#try-it-in-60-seconds) · [Google ADK and other agents](#add-it-to-your-agent) · [FAQ](#faq)
@@ -17,32 +21,6 @@ Jump to: [mask secrets in Python logs](#mask-secrets-in-python-logs) ·
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 ![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue)
 ![google-adk tested](https://img.shields.io/badge/google--adk%20tested-2.5.0%20%7C%20latest-4285F4)
-
-## What an agent audit log looks like
-
-The prompt said "always check the budget". The log shows the planner did not, and a rule flags it:
-
-```text
-turn 8d02c2d885cb4472  session=s-2  duration=354.8ms  agents=2  llm=2  tools=1  violations=1
-       +0.0ms  turn_start                                                      input_chars=35
-       +0.0ms  agent_start        planner
-       +0.0ms  llm_request        planner fake-llm
-     +121.1ms  llm_response       planner fake-llm       ok           120.7ms  in=812 out=64 finish=STOP
-     +121.1ms  tool_call          planner search_hotels                        args=city,nights
-     +152.0ms  tool_result        planner search_hotels  ok            30.5ms
-     +152.0ms  agent_end          planner                ok           152.7ms
-     +153.2ms  agent_start        writer
-     +153.2ms  llm_request        writer  fake-llm
-     +353.9ms  llm_response       writer  fake-llm       ok           200.2ms  in=1430 out=210 finish=STOP
-     +353.9ms  final_response     writer                                       chars=54
-     +353.9ms  agent_end          writer                 ok           201.0ms
-     +353.9ms  reply_selected                                                  agent=writer chars=54
- !!  +353.9ms  invariant_violation                                              required_tool_calls(check_budget): required tool(s) not called: check_budget
-     +354.9ms  turn_end                                               354.8ms  llm=2 tools=1 errors=0 violations=1
-```
-
-This is the real output of [`examples/quickstart.py`](examples/quickstart.py) piped into `scripts/turn_timeline.py`.
-Every line is a JSON event written by code, not by the model.
 
 ## Mask secrets in Python logs
 
@@ -76,6 +54,32 @@ register_secret_values(BOT_TOKEN=token)   # only for secrets that are not in an 
 
 The same bug has been reported elsewhere, for example in the OpenClaw advisory
 [Telegram bot token exposure via logs](https://github.com/openclaw/openclaw/security/advisories/GHSA-chf7-jq6g-qrwv).
+
+## What an agent audit log looks like
+
+The prompt said "always check the budget". The log shows the planner did not, and a rule flags it:
+
+```text
+turn 8d02c2d885cb4472  session=s-2  duration=354.8ms  agents=2  llm=2  tools=1  violations=1
+       +0.0ms  turn_start                                                      input_chars=35
+       +0.0ms  agent_start        planner
+       +0.0ms  llm_request        planner fake-llm
+     +121.1ms  llm_response       planner fake-llm       ok           120.7ms  in=812 out=64 finish=STOP
+     +121.1ms  tool_call          planner search_hotels                        args=city,nights
+     +152.0ms  tool_result        planner search_hotels  ok            30.5ms
+     +152.0ms  agent_end          planner                ok           152.7ms
+     +153.2ms  agent_start        writer
+     +153.2ms  llm_request        writer  fake-llm
+     +353.9ms  llm_response       writer  fake-llm       ok           200.2ms  in=1430 out=210 finish=STOP
+     +353.9ms  final_response     writer                                       chars=54
+     +353.9ms  agent_end          writer                 ok           201.0ms
+     +353.9ms  reply_selected                                                  agent=writer chars=54
+ !!  +353.9ms  invariant_violation                                              required_tool_calls(check_budget): required tool(s) not called: check_budget
+     +354.9ms  turn_end                                               354.8ms  llm=2 tools=1 errors=0 violations=1
+```
+
+This is the real output of [`examples/quickstart.py`](examples/quickstart.py) piped into `scripts/turn_timeline.py`.
+Every line is a JSON event written by code, not by the model.
 
 ## Why this exists
 
