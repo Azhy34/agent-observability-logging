@@ -55,14 +55,28 @@ _SECRET_PATTERNS = [
     ("TELEGRAM_BOT_TOKEN", re.compile(r"(?<!\d)\d{8,12}(?::|%3[Aa])[A-Za-z0-9_\-]{35}(?![A-Za-z0-9_\-])")),
     ("ANTHROPIC_KEY", re.compile(_START + r"sk-ant-[A-Za-z0-9_\-]{20,}")),
     ("OPENAI_KEY", re.compile(_START + r"sk-(?:proj-)?[A-Za-z0-9_\-]{20,}")),
-    ("GITHUB_TOKEN", re.compile(_START + r"gh[pousr]_[A-Za-z0-9]{30,}")),
-    ("AWS_ACCESS_KEY", re.compile(_START + r"AKIA[0-9A-Z]{16}\b")),
+    ("GITHUB_TOKEN", re.compile(_START + r"(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{50,})")),
+    ("GITLAB_TOKEN", re.compile(_START + r"glpat-[A-Za-z0-9_\-]{20,}")),
+    ("AWS_ACCESS_KEY", re.compile(_START + r"(?:AKIA|ASIA)[0-9A-Z]{16}\b")),  # ASIA: temporary credentials
+    ("GOOGLE_CLIENT_SECRET", re.compile(_START + r"GOCSPX-[A-Za-z0-9_\-]{20,}")),
+    ("STRIPE_KEY", re.compile(_START + r"[sr]k_(?:live|test)_[A-Za-z0-9]{16,}")),
+    ("STRIPE_WEBHOOK_SECRET", re.compile(_START + r"whsec_[A-Za-z0-9+/]{24,}=*")),
+    ("HUGGINGFACE_TOKEN", re.compile(_START + r"hf_[A-Za-z0-9]{30,}")),
+    ("GROQ_KEY", re.compile(_START + r"gsk_[A-Za-z0-9]{30,}")),
+    ("XAI_KEY", re.compile(_START + r"xai-[A-Za-z0-9]{30,}")),
+    ("REPLICATE_TOKEN", re.compile(_START + r"r8_[A-Za-z0-9]{30,}")),
+    ("SENDGRID_KEY", re.compile(_START + r"SG\.[A-Za-z0-9_\-]{16,}\.[A-Za-z0-9_\-]{30,}")),
+    ("NPM_TOKEN", re.compile(_START + r"npm_[A-Za-z0-9]{36}")),
+    ("PYPI_TOKEN", re.compile(_START + r"pypi-AgE[A-Za-z0-9_\-]{30,}")),
+    ("SHOPIFY_TOKEN", re.compile(_START + r"shp(?:at|ca|pa|ss)_[A-Fa-f0-9]{32}")),
+    ("META_ACCESS_TOKEN", re.compile(_START + r"EAA[A-Za-z0-9]{60,}")),
+    ("LOGFIRE_TOKEN", re.compile(_START + r"pylf_v\d+_[A-Za-z0-9_]{20,}")),
     ("SLACK_TOKEN", re.compile(_START + r"xox[abprs]-[A-Za-z0-9\-]{10,}")),
 ]
 
 # (label, pattern, replacement) — the prefix is kept, only the value is masked
 _CONTEXT_PATTERNS = [
-    ("AUTH_HEADER", re.compile(r"(?i)\b(authorization[\"']?\s*[:=]\s*[\"']?(?:bearer|basic|token)\s+)[^\s\"',;)]+"), r"\1" + MASK),
+    ("AUTH_HEADER", re.compile(r"(?i)\b(authorization\\{0,8}[\"']?\s*[:=]\s*\\{0,8}[\"']?(?:bearer|basic|token)\s+)(?!\[REDACTED)(?:[^\s\"',;)\\]|\\(?!\\{0,8}[\"']))+"), r"\1" + MASK),
     ("BEARER", re.compile(r"(?i)\b(bearer\s+)(?!\[REDACTED)[A-Za-z0-9._~+/\-]{12,}=*"), r"\1" + MASK),
     ("URL_PASSWORD", re.compile(r"(?i)\b([a-z][a-z0-9+.\-]*://[^:/\s@]+:)(?!\[REDACTED)[^@/\s]+(@)"), r"\1" + MASK + r"\2"),
     # webhooks whose URL path IS the credential; errors often show the path without the host
@@ -70,11 +84,15 @@ _CONTEXT_PATTERNS = [
     ("DISCORD_WEBHOOK", re.compile(r"(/webhooks/\d{15,}/)[A-Za-z0-9_\-]{40,}"), r"\1" + MASK),
     ("URL_QUERY_SECRET", re.compile(
         r"(?i)([?&](?:key|api[_\-]?key|apikey|token|access_token|id_token|refresh_token|client_secret|secret|"
-        r"password|passwd|sig|signature|auth)=)(?!\[REDACTED)[^&#\s\"'<>]+"), r"\1" + MASK),
+        r"password|passwd|sig|signature|auth)=)(?!\[REDACTED)(?:[^&#\s\"'<>\\]|\\(?!\\{0,8}[\"']))+"), r"\1" + MASK),
     ("KEY_VALUE_SECRET", re.compile(
         r"(?i)\b((?:[a-z0-9]+[_\-])*(?:api[_\-]?key|apikey|secret|token|password|passwd|pwd|access[_\-]?key)"
-        r"[\"']?\s*[:=]\s*[\"']?)(?!\[REDACTED)[^\"'\s,;}&]{4,}"), r"\1" + MASK),
+        # \\{0,8}: the quotes are escaped when JSON is stored inside a JSON string (tool results in spans)
+        r"\\{0,8}[\"']?\s*[:=]\s*\\{0,8}[\"']?)(?!\[REDACTED)(?:[^\"'\s,;}&\\]|\\(?!\\{0,8}[\"'])){4,}"), r"\1" + MASK),
 ]
+
+# images, audio and files inlined as data URIs: useless in a log, and they may hold personal data
+_DATA_URI = re.compile(r"data:([\w.+\-]+/[\w.+\-]+)?(?:;[\w.+\-]+=[\w.+\-]+)*;base64,([A-Za-z0-9+/_\-]{64,}={0,2})")
 
 _EMAIL = re.compile(r"\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b")
 _PHONE = re.compile(r"(?<![\w+])\+\d{1,3}(?:[\s\-.]?\(?\d{1,4}\)?){2,5}")
@@ -167,9 +185,11 @@ def _redact_pii(text: str) -> str:
     return _PHONE.sub(_phone, text)
 
 
-def redact_text(text: str, max_len: int = DEFAULT_MAX_STR) -> str:
+def redact_text(text: str, max_len: int = DEFAULT_MAX_STR, *, pii: bool = True) -> str:
+    """Mask secrets and PII in one string. pii=False: secrets only (for technical ids that can look like a card)."""
     if not text:
         return text
+    text = _DATA_URI.sub(lambda m: f"[BASE64:{m.group(1) or 'data'}, {len(m.group(2)) * 3 // 4} bytes]", text)
     for value, name in sorted(_exact_secrets.items(), key=lambda kv: -len(kv[0])):
         if value in text:
             text = text.replace(value, f"[REDACTED_ENV:{name}]")
@@ -177,7 +197,8 @@ def redact_text(text: str, max_len: int = DEFAULT_MAX_STR) -> str:
         text = pat.sub(f"[REDACTED_{label}]", text)
     for _, pat, repl in _CONTEXT_PATTERNS:
         text = pat.sub(repl, text)
-    text = _redact_pii(text)
+    if pii:
+        text = _redact_pii(text)
     if len(text) > max_len:
         text = text[:max_len] + f"...[TRUNCATED {len(text) - max_len} chars]"
     return text
