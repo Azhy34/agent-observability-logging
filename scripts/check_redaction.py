@@ -78,6 +78,32 @@ URL_CASES = {   # name: (text, the part that must disappear, the part that must 
         f"/login?next=https%3A%2F%2Fapi.example.com%2Fv1%3Fkey%3D{CANARIES['google_api_key']}",
         CANARIES["google_api_key"], "/login?next="),
 }
+_BODY = "FakeCanary0" * 8    # 88 letters and digits
+VENDOR_KEYS = {   # free text around them, no `key=` hint: only the format itself can catch these
+    "GitHub fine-grained token": "github" + "_pat_" + _BODY[:22] + "_" + _BODY[:59],
+    "GitLab token": "gl" + "pat-" + _BODY[:20],
+    "AWS temporary key": "AS" + "IA" + "FAKECANARY012345",
+    "Google OAuth client secret": "GOC" + "SPX-" + _BODY[:28],
+    "Stripe live key": "sk" + "_live_" + _BODY[:24],
+    "Stripe restricted key": "rk" + "_test_" + _BODY[:24],
+    "Stripe webhook secret": "wh" + "sec_" + _BODY[:32],
+    "Hugging Face token": "h" + "f_" + _BODY[:34],
+    "Groq key": "g" + "sk_" + _BODY[:52],
+    "xAI key": "x" + "ai-" + _BODY[:80],
+    "OpenRouter key": "sk" + "-or-v1-" + "0123456789abcdef" * 4,
+    "Replicate token": "r" + "8_" + _BODY[:37],
+    "SendGrid key": "S" + "G." + _BODY[:22] + "." + _BODY[:43],
+    "npm token": "np" + "m_" + _BODY[:36],
+    "PyPI token": "py" + "pi-AgEIcHlwaS5vcmc" + _BODY[:60],
+    "Shopify token": "shp" + "at_" + "0123456789abcdef" * 2,
+    "Meta access token": "EA" + "A" + _BODY + _BODY,
+    "Logfire token": "py" + "lf_v1_eu_" + _BODY[:43],
+}
+HARMLESS = (   # look a bit like keys: must stay readable
+    "task-1234 finished", "sk_live_ prefix", "npm_config_cache=/tmp", "hf_hub_download failed", "whsec_ is the prefix",
+    "input_tokens: 812", "GET /v1/xai-models/list", "commit a271a46c0de1234567890abcdef1234567890abc",
+    "data:image/png;base64,", r"path C:\new\table",
+)
 ENV_SECRET = "p@ss/w:rd+Canary=9"    # special characters: appears percent-encoded in URLs and DSNs
 
 # Runs in a child process: the output below is written by the interpreter, not by a log call.
@@ -327,6 +353,63 @@ def main() -> int:
         if redaction.find_secrets(out):
             problems.append("the validator flags the masked text")
         check(f"{name} masked", not problems, "; ".join(problems))
+
+    # --- vendor key formats in free text, without a key name next to them ----------------------------------------------
+    for name, value in VENDOR_KEYS.items():
+        text = f"request failed for {value} (401)"
+        out = redaction.redact_text(text)
+        ok = (out.startswith("request failed for [REDACTED_") and out.endswith("] (401)")
+              and bool(redaction.find_secrets(text)) and not redaction.find_secrets(out))
+        check(f"{name} masked by format", ok)
+    changed = [t for t in HARMLESS if redaction.redact_text(t) != t]
+    check("harmless look-alikes stay readable", not changed, f"changed: {changed}" if changed else "")
+
+    # --- JSON stored inside a JSON string: the quotes are escaped, once or twice ------------------------------------------
+    inner = {"password": "Canary-Pass-77", "headers": {"Authorization": "Basic Q2FuYXJ5OkZha2U="}, "city": "Alpha",
+             "link": "https://x.example/a?key=opaque-Canary-Pass-88"}
+    once = json.dumps({"result": json.dumps(inner)})
+    twice = json.dumps({"response": once})
+    problems = []
+    for label, text in (("plain", json.dumps(inner)), ("escaped once", once), ("escaped twice", twice)):
+        out = redaction.redact_text(text)
+        if "Canary-Pass" in out or "Q2FuYXJ5" in out:
+            problems.append(f"{label}: leaked")
+        if "Alpha" not in out:
+            problems.append(f"{label}: lost the other fields")
+        if redaction.find_secrets(out):
+            problems.append(f"{label}: the validator flags the masked text")
+        try:
+            json.loads(out)
+        except ValueError:
+            problems.append(f"{label}: the result is no longer valid JSON")
+    check("passwords in escaped JSON masked, JSON stays valid", not problems, "; ".join(problems))
+
+    # --- inline images ----------------------------------------------------------------------------------------------------
+    out = redaction.redact_text('{"image": "data:image/png;base64,' + "iVBORw0KGgo" * 3000 + '=="}')
+    check("base64 data URI replaced by its type and size",
+          "iVBORw0" not in out and "[BASE64:image/png, " in out and len(out) < 100, out[:80])
+
+    # --- span parts outside the attributes: event names and the resource ----------------------------------------------------
+    from opentelemetry.sdk.resources import Resource
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    span_out = InMemorySpanExporter()
+    provider = TracerProvider(resource=Resource({
+        "service.name": "canary-service", "host.id": "4111111111111111",
+        "process.command_args": ["app", f"--url=https://api.telegram.org/bot{URL_TOKEN}/getMe"]}))
+    provider.add_span_processor(SimpleSpanProcessor(otel_setup.make_redacting_exporter(span_out)))
+    with provider.get_tracer("canary").start_as_current_span("probe") as probe:
+        probe.add_event(f"GET /bot{URL_TOKEN}/getMe failed")
+    done = span_out.get_finished_spans()[0]
+    attrs = dict(done.resource.attributes)
+    problems = []
+    if URL_TOKEN_TAIL in done.events[0].name:
+        problems.append("event name leaked")
+    if URL_TOKEN_TAIL in str(attrs):
+        problems.append("resource leaked")
+    if attrs.get("service.name") != "canary-service" or attrs.get("host.id") != "4111111111111111":
+        problems.append("resource ids changed")
+    check("span event names and resource attributes masked", not problems, "; ".join(problems))
 
     # --- a registered value is masked in its percent-encoded forms too ------------------------------------------------
     redaction.register_secret_values(CANARY_DB_PASSWORD=ENV_SECRET)

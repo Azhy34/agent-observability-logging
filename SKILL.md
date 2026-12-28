@@ -6,7 +6,8 @@ description: >-
   one schema, with trace correlation, secret and PII redaction, and invariant checks that flag when the LLM skipped a
   step. Use when adding, reviewing or debugging logging, observability, tracing, monitoring or an audit trail for
   agents, multi-agent systems, tool-calling LLM apps, Google ADK, LangGraph, OpenAI Agents SDK or custom agent loops;
-  when you must know what an agent actually did; when API keys, tokens or personal data leak into logs or spans; when
+  when you must know what an agent actually did; when API keys, bot tokens or personal data leak into Python logs,
+  tracebacks or spans and must be masked (log redaction); when
   you need OpenTelemetry/OTLP, Google Cloud Logging or Cloud Trace output; or when a prompt rule (call the
   verification step, only one agent answers, never ask questions) must be verified instead of trusted.
 ---
@@ -135,14 +136,17 @@ setup_tracing("my-agent")                  # TracerProvider; exporter by profile
 | Library and server logs | httpx: `HTTP Request: GET ...&key=AIza...`; uvicorn access line | same formatter on the root logger, httpx at WARNING, server loggers re-routed |
 | Spans (framework) | ADK stores tool results and prompts in `gcp.vertex.agent.*` | `apply_prod_privacy_defaults()` |
 | Spans (auto-instrumentation) | `http.url` / `url.query` with `?key=...`, `exception.message` | `RedactingSpanExporter` around every exporter `setup_tracing()` installs |
+| Spans (the parts around the attributes) | a URL in an event name, `process.command_args` in the resource | the same exporter masks event names and resource attributes |
 | Secrets in the URL path | a network error with `url: /bot<token>/sendMessage`, Slack and Discord webhook URLs | patterns that match inside a path and after percent-escapes (`%3A`, `%3D`) |
 | Crashes, past every logger | the interpreter prints an uncaught exception to stderr; `logging` prints the raw arguments of a badly formatted call | `setup_logging()` installs exception hooks and a handler whose failure report has no values |
 | Unknown formats | keys with no recognizable prefix | `register_env_secrets()`: exact values of `*_KEY` / `*_TOKEN` / `*SECRET*` env vars, also percent-encoded; `register_secret_values()` for secrets from a secret manager or a file |
 
 **Masked:** PEM private keys, JWT, Google API keys, Google OAuth tokens, Telegram bot tokens, OpenAI/Anthropic keys,
-GitHub tokens, AWS access keys, Slack tokens, Slack and Discord webhook URLs, `Authorization: Bearer|Basic`, passwords in URLs, secrets in query
+GitHub, GitLab, npm and PyPI tokens, AWS access keys, Google OAuth client secrets, Stripe, SendGrid, Shopify and Meta
+keys, Hugging Face, Groq, xAI, OpenRouter, Replicate and Logfire keys, Slack tokens, Slack and Discord webhook URLs, `Authorization: Bearer|Basic`, passwords in URLs, secrets in query
 strings, `key=value` pairs; PII: email, phone numbers with `+`, card numbers (Luhn-checked), IBAN. Values under keys
-such as `api_key`, `token`, `password`, `authorization`, `cookie` are masked whatever their type. Unknown objects
+such as `api_key`, `token`, `password`, `authorization`, `cookie` are masked whatever their type, and `key: value` pairs
+are also found in JSON stored inside a JSON string. Base64 data URIs become `[BASE64:image/png, N bytes]`. Unknown objects
 (sessions, tool contexts, API clients) become `<TypeName>`: `str(obj)` is never called.
 `LOG_PII_MODE=hash` + `LOG_HASH_SALT` pseudonymizes instead of masking (without a salt it falls back to masking).
 

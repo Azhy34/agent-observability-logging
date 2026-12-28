@@ -82,19 +82,39 @@ def _redact_attributes(attributes):
     return {key: _redact_value(key, value) for key, value in attributes.items()}
 
 
+def _redact_resource(resource):
+    """Resource attributes can hold secrets too (process.command_args, OTEL_RESOURCE_ATTRIBUTES).
+
+    Secrets only, no PII rules: exporters read numeric ids from here (host.id) that can look like a card number."""
+    from opentelemetry.sdk.resources import Resource
+
+    def clean(key, value):
+        if is_sensitive_key(key):
+            return MASK
+        if isinstance(value, str):
+            return redact_text(value, _SPAN_MAX_STR, pii=False)
+        if isinstance(value, (list, tuple)):
+            return [redact_text(v, _SPAN_MAX_STR, pii=False) if isinstance(v, str) else v for v in value]
+        return value
+
+    if resource is None:
+        return None
+    return Resource({k: clean(k, v) for k, v in resource.attributes.items()}, resource.schema_url)
+
+
 def _redact_span(span):
-    """Rebuild a ReadableSpan with attributes, events (exception.message/stacktrace), links and status redacted."""
+    """Rebuild a ReadableSpan with name, resource, attributes, events, links and status redacted."""
     from opentelemetry.sdk.trace import Event, ReadableSpan
     from opentelemetry.trace import Link
     from opentelemetry.trace.status import Status, StatusCode
 
-    events = tuple(Event(e.name, _redact_attributes(e.attributes), e.timestamp) for e in (span.events or ()))
+    events = tuple(Event(redact_text(e.name, 500), _redact_attributes(e.attributes), e.timestamp) for e in (span.events or ()))
     links = tuple(Link(link.context, _redact_attributes(link.attributes)) for link in (span.links or ()))
     status = span.status
     if status.status_code is StatusCode.ERROR and status.description:
         status = Status(StatusCode.ERROR, redact_text(status.description, 500))
     return ReadableSpan(
-        name=redact_text(span.name, 500), context=span.context, parent=span.parent, resource=span.resource,
+        name=redact_text(span.name, 500), context=span.context, parent=span.parent, resource=_redact_resource(span.resource),
         attributes=_redact_attributes(span.attributes), events=events, links=links, kind=span.kind,
         status=status, start_time=span.start_time, end_time=span.end_time,
         instrumentation_scope=span.instrumentation_scope,
@@ -109,8 +129,9 @@ class RedactingSpanExporter(SpanExporter):
       - string attribute values -> redaction.redact_text();
       - values under sensitive keys (api_key, token, password, authorization, cookie, ...) -> "[REDACTED]";
       - sequences of strings are redacted item by item;
-      - event attributes (exception.message, exception.stacktrace), link attributes, the span name and
-        the status description are redacted too.
+      - event names and attributes (exception.message, exception.stacktrace), link attributes, the span name and
+        the status description are redacted too;
+      - resource attributes (process.command_args, ...): secrets only.
     Fails closed: a span that cannot be redacted is dropped, never exported raw.
     """
 

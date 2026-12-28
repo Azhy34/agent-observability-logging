@@ -69,6 +69,8 @@ register_secret_values(BOT_TOKEN=token)   # only for secrets that are not in an 
 | Query string | `?key=`, `?token=`, `?api_key=` | yes, by parameter name |
 | Connection string | `postgresql://user:PASSWORD@host/db` | yes |
 | Header text in a log line | `Authorization: Bearer ...` | yes |
+| Anywhere in the text | keys of OpenAI, Anthropic, Google, AWS, GitHub, GitLab, Stripe, Slack, Hugging Face, Groq, xAI, OpenRouter, Replicate, SendGrid, Shopify, Meta, npm, PyPI | yes, by format |
+| JSON inside a string | `"{\"password\": \"...\"}"` in a tool result | yes, by key name |
 | Your own format | an opaque key | yes, if it is in an env variable named like `*_KEY`, `*_TOKEN`, `*SECRET*`, or registered |
 | `print()`, platform and proxy request logs | Cloud Run request log, nginx access log | no, see [Limits](#limits) |
 
