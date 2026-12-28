@@ -10,6 +10,9 @@ Plants fake secrets / PII into every leak channel and checks that none reaches t
 Also checks: extra fields kept, trace fields present and valid, async span duration is real, a child of a remote
 "not sampled" parent (Cloud Run) is still exported, respect_upstream_sampling restores the plain ParentBased
 sampler, the redacting exporter forwards force_flush/shutdown.
+Secrets inside URLs (path, webhook, percent-encoded) are checked WITHOUT registering them as env secrets, because the
+patterns alone must catch them. Output that bypasses log calls (uncaught exceptions in the main thread, in a thread
+and in __del__, and logging's own "--- Logging error ---" dump) is checked in child processes, stdout and stderr.
 
 Usage: python scripts/check_redaction.py      (needs opentelemetry-sdk)
 Env:   SKILL_REFERENCES_DIR=<dir>  run the same checks against another copy of references/ (default: ../references)
@@ -19,6 +22,7 @@ import io
 import json
 import logging
 import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -33,6 +37,7 @@ from opentelemetry.trace.status import Status, StatusCode  # noqa: E402
 
 import json_logging as gjf  # noqa: E402
 import otel_setup  # noqa: E402
+import redaction  # noqa: E402
 from otel_setup import setup_tracing  # noqa: E402
 from tracer_tool_decorator import trace_tool  # noqa: E402
 
@@ -53,6 +58,57 @@ PEM = f"-----BEGIN PRIVATE KEY-----\n{CANARIES['private_key_body']}\n-----END PR
 OPAQUE_QUERY_KEY = "q7Zp-opaque-query-3Xw9"      # no known format: only the `key=` query rule can catch it
 OPAQUE_HEADER = "hdr-opaque-value-8Kd2Lm4"       # no known format: only the sensitive attribute NAME can catch it
 SERVER_LOGGERS = ("uvicorn", "uvicorn.error", "uvicorn.access", "gunicorn", "gunicorn.error", "gunicorn.access")
+
+# Fake values in the real formats, assembled from parts so that secret scanners do not flag this file.
+URL_TOKEN_TAIL = "AAFakeCanary" + "z" * 23
+URL_TOKEN = "1234567890:" + URL_TOKEN_TAIL
+SLACK_TAIL = "FakeCanary" + "z" * 14
+DISCORD_TAIL = "FakeCanary" + "z" * 58
+URL_CASES = {   # name: (text, the part that must disappear, the part that must stay readable)
+    "bot token in the URL path (requests/urllib3 error)": (
+        "HTTPSConnectionPool(host='api.telegram.org', port=443): Max retries exceeded with url: "
+        f"/bot{URL_TOKEN}/sendMessage", URL_TOKEN_TAIL, "/sendMessage"),
+    "bot token in a file download URL": (
+        f"GET https://api.telegram.org/file/bot{URL_TOKEN}/photos/file_1.jpg", URL_TOKEN_TAIL, "/photos/file_1.jpg"),
+    "percent-encoded bot token": (f"url: /bot{URL_TOKEN.replace(':', '%3A')}/getMe", URL_TOKEN_TAIL, "/getMe"),
+    "lowercase percent-encoded bot token": (f"url: /bot{URL_TOKEN.replace(':', '%3a')}/getMe", URL_TOKEN_TAIL, "/getMe"),
+    "Slack webhook path": (f"url: /services/T00000000/B00000000/{SLACK_TAIL} (timeout)", SLACK_TAIL, "/services/"),
+    "Discord webhook path": (f"url: /api/webhooks/{'1' * 18}/{DISCORD_TAIL}?wait=true", DISCORD_TAIL, "?wait=true"),
+    "API key in a percent-encoded nested URL": (
+        f"/login?next=https%3A%2F%2Fapi.example.com%2Fv1%3Fkey%3D{CANARIES['google_api_key']}",
+        CANARIES["google_api_key"], "/login?next="),
+}
+ENV_SECRET = "p@ss/w:rd+Canary=9"    # special characters: appears percent-encoded in URLs and DSNs
+
+# Runs in a child process: the output below is written by the interpreter, not by a log call.
+CRASH_CHILD = """
+import logging, sys, threading
+sys.path.insert(0, sys.argv[1])
+from json_logging import setup_logging
+setup_logging("canary", json_mode=sys.argv[3] == "json", profile="generic")
+secret = "1234567890:" + "AAFakeCanary" + "z" * 23
+def send():
+    raise ConnectionError(f"Max retries exceeded with url: /bot{secret}/sendMessage")
+class Broken:
+    def __del__(self):
+        send()
+if sys.argv[2] == "main":
+    send()
+elif sys.argv[2] == "thread":
+    t = threading.Thread(target=send); t.start(); t.join()
+elif sys.argv[2] == "del":
+    b = Broken(); del b
+elif sys.argv[2] == "bad_format":
+    logging.getLogger("app").error("count %d", secret)
+"""
+
+
+def run_crash_child(kind: str, mode: str) -> tuple[int, str]:
+    refs = os.environ.get("SKILL_REFERENCES_DIR") or str(Path(__file__).resolve().parent.parent / "references")
+    env = {k: v for k, v in os.environ.items() if k not in ("LOG_PROFILE", "LOG_PII_MODE")}
+    done = subprocess.run([sys.executable, "-c", CRASH_CHILD, refs, kind, mode], capture_output=True, text=True,
+                          encoding="utf-8", errors="replace", env=env, timeout=60)
+    return done.returncode, done.stdout + done.stderr
 
 
 class FakeToolContext:
@@ -257,6 +313,48 @@ def main() -> int:
               forwarded and otel_setup.make_redacting_exporter(wrapper) is wrapper, str(recorder.calls))
     except Exception as exc:  # noqa: BLE001
         check("redacting exporter forwards force_flush and shutdown", False, type(exc).__name__)
+
+    # --- secrets inside URLs, caught by pattern only (not registered as env secrets) ---------------------------------
+    for name, (text, secret, keep) in URL_CASES.items():
+        out = redaction.redact_text(text)
+        problems = []
+        if secret in out:
+            problems.append("leaked")
+        if keep not in out:
+            problems.append("the URL lost its readable part")
+        if not redaction.find_secrets(text):
+            problems.append("the validator does not see it")
+        if redaction.find_secrets(out):
+            problems.append("the validator flags the masked text")
+        check(f"{name} masked", not problems, "; ".join(problems))
+
+    # --- a registered value is masked in its percent-encoded forms too ------------------------------------------------
+    redaction.register_secret_values(CANARY_DB_PASSWORD=ENV_SECRET)
+    forms = ("p@ss/w:rd+Canary=9", "p%40ss%2Fw%3Ard%2BCanary%3D9", "p%40ss%2fw%3ard%2bCanary%3d9",
+             "p%40ss/w%3Ard%2BCanary%3D9")
+    missed = [i for i, f in enumerate(forms)
+              if "Canary=9" in redaction.redact_text(f"dsn {f} end") or "Canary%3" in redaction.redact_text(f"dsn {f} end")
+              or "CANARY_DB_PASSWORD" not in redaction.find_secrets(f"dsn {f} end")]
+    check("registered secret masked in percent-encoded forms", not missed, f"missed forms: {missed}" if missed else "")
+
+    # --- output written past the log calls ----------------------------------------------------------------------------
+    for kind, label, exit_code, marker in (
+            ("main", "uncaught exception", 1, "ConnectionError"),
+            ("thread", "uncaught exception in a thread", 0, "ConnectionError"),
+            ("del", "exception ignored in __del__", 0, "ConnectionError"),
+            ("bad_format", "logging's own error dump", 0, "TypeError")):
+        for mode in ("json", "text"):
+            code, out = run_crash_child(kind, mode)
+            problems = []
+            if URL_TOKEN_TAIL in out:
+                problems.append("leaked")
+            if marker not in out:
+                problems.append("the error type is lost")
+            if code != exit_code:
+                problems.append(f"exit code {code}, expected {exit_code}")
+            if mode == "json" and any(not l.startswith("{") for l in out.splitlines() if l.strip()):
+                problems.append("non-JSON output")
+            check(f"{label} masked ({mode})", not problems, "; ".join(problems))
 
     ok = all(results)
     print("RESULT:", "PASS" if ok else "FAIL")

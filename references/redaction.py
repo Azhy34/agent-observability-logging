@@ -18,6 +18,7 @@ import dataclasses
 import hashlib
 import os
 import re
+import urllib.parse
 from collections.abc import Mapping
 from typing import Any, Callable
 
@@ -42,18 +43,21 @@ def is_sensitive_key(key: str) -> bool:
 
 
 # --- string patterns: specific formats first, generic ones last -------------------------------------
+# A word boundary, or right after a percent-escape: in "%3DAIza..." the "D" and the "A" have no \b between them.
+_START = r"(?:\b|(?<=%[0-9A-Fa-f]{2}))"
 _SECRET_PATTERNS = [
     ("PRIVATE_KEY", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----")),
-    ("JWT", re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}")),
-    ("GOOGLE_API_KEY", re.compile(r"\bAIza[0-9A-Za-z_\-]{35}(?![0-9A-Za-z_\-])")),
-    ("GOOGLE_OAUTH_TOKEN", re.compile(r"\bya29\.[0-9A-Za-z_\-]{20,}")),
+    ("JWT", re.compile(_START + r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}")),
+    ("GOOGLE_API_KEY", re.compile(_START + r"AIza[0-9A-Za-z_\-]{35}(?![0-9A-Za-z_\-])")),
+    ("GOOGLE_OAUTH_TOKEN", re.compile(_START + r"ya29\.[0-9A-Za-z_\-]{20,}")),
     ("GOOGLE_REFRESH_TOKEN", re.compile(r"(?<![\w/])1//[0-9A-Za-z_\-]{20,}")),
-    ("TELEGRAM_BOT_TOKEN", re.compile(r"\b\d{8,10}:[A-Za-z0-9_\-]{35}(?![A-Za-z0-9_\-])")),
-    ("ANTHROPIC_KEY", re.compile(r"\bsk-ant-[A-Za-z0-9_\-]{20,}")),
-    ("OPENAI_KEY", re.compile(r"\bsk-(?:proj-)?[A-Za-z0-9_\-]{20,}")),
-    ("GITHUB_TOKEN", re.compile(r"\bgh[pousr]_[A-Za-z0-9]{30,}")),
-    ("AWS_ACCESS_KEY", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
-    ("SLACK_TOKEN", re.compile(r"\bxox[abprs]-[A-Za-z0-9\-]{10,}")),
+    # the token sits in the URL path right after "bot" (/bot<token>/sendMessage), where \b does not match
+    ("TELEGRAM_BOT_TOKEN", re.compile(r"(?<!\d)\d{8,12}(?::|%3[Aa])[A-Za-z0-9_\-]{35}(?![A-Za-z0-9_\-])")),
+    ("ANTHROPIC_KEY", re.compile(_START + r"sk-ant-[A-Za-z0-9_\-]{20,}")),
+    ("OPENAI_KEY", re.compile(_START + r"sk-(?:proj-)?[A-Za-z0-9_\-]{20,}")),
+    ("GITHUB_TOKEN", re.compile(_START + r"gh[pousr]_[A-Za-z0-9]{30,}")),
+    ("AWS_ACCESS_KEY", re.compile(_START + r"AKIA[0-9A-Z]{16}\b")),
+    ("SLACK_TOKEN", re.compile(_START + r"xox[abprs]-[A-Za-z0-9\-]{10,}")),
 ]
 
 # (label, pattern, replacement) — the prefix is kept, only the value is masked
@@ -61,6 +65,9 @@ _CONTEXT_PATTERNS = [
     ("AUTH_HEADER", re.compile(r"(?i)\b(authorization[\"']?\s*[:=]\s*[\"']?(?:bearer|basic|token)\s+)[^\s\"',;)]+"), r"\1" + MASK),
     ("BEARER", re.compile(r"(?i)\b(bearer\s+)(?!\[REDACTED)[A-Za-z0-9._~+/\-]{12,}=*"), r"\1" + MASK),
     ("URL_PASSWORD", re.compile(r"(?i)\b([a-z][a-z0-9+.\-]*://[^:/\s@]+:)(?!\[REDACTED)[^@/\s]+(@)"), r"\1" + MASK + r"\2"),
+    # webhooks whose URL path IS the credential; errors often show the path without the host
+    ("SLACK_WEBHOOK", re.compile(r"(/services/T[A-Z0-9]{6,}/B[A-Z0-9]{6,}/)[A-Za-z0-9]{16,}"), r"\1" + MASK),
+    ("DISCORD_WEBHOOK", re.compile(r"(/webhooks/\d{15,}/)[A-Za-z0-9_\-]{40,}"), r"\1" + MASK),
     ("URL_QUERY_SECRET", re.compile(
         r"(?i)([?&](?:key|api[_\-]?key|apikey|token|access_token|id_token|refresh_token|client_secret|secret|"
         r"password|passwd|sig|signature|auth)=)(?!\[REDACTED)[^&#\s\"'<>]+"), r"\1" + MASK),
@@ -77,11 +84,21 @@ _IBAN = re.compile(r"\b[A-Z]{2}\d{2}(?: ?[A-Z0-9]{4}){2,7}(?: ?[A-Z0-9]{1,3})?\b
 _exact_secrets: dict[str, str] = {}  # value -> label
 
 
+def _url_forms(value: str) -> set[str]:
+    """The value as is and percent-encoded the ways HTTP libraries write it into URLs (%3A and %3a)."""
+    encoded = {urllib.parse.quote(value, safe=""), urllib.parse.quote(value), urllib.parse.quote_plus(value)}
+    lower = {re.sub(r"%[0-9A-F]{2}", lambda m: m.group(0).lower(), e) for e in encoded}
+    return {value} | encoded | lower
+
+
 def register_secret_values(**named_values: str) -> None:
-    """Mask these exact values everywhere, e.g. register_secret_values(RAPIDAPI_KEY=os.environ[...])."""
+    """Mask these exact values everywhere, also percent-encoded, e.g. register_secret_values(RAPIDAPI_KEY=...).
+
+    Call it for secrets that do not come from environment variables (a secret manager, a config file)."""
     for name, value in named_values.items():
         if value and len(value) >= 8:
-            _exact_secrets[value] = name
+            for form in _url_forms(value):
+                _exact_secrets[form] = name
 
 
 _NOT_SECRET_ENV = {"PWD", "OLDPWD", "SSH_AUTH_SOCK", "GPG_AGENT_INFO"}

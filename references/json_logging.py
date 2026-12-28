@@ -5,6 +5,7 @@ Every record (own code AND third-party libraries such as httpx) goes through Jso
 the whole payload (message + extra + traceback) is masked by redaction.sanitize() in one call,
 then the trace fields are added. Nothing is printed around it.
 uvicorn/gunicorn loggers (propagate=False by default) are re-routed to the root handler by setup_logging().
+Uncaught exceptions and logging's own error dump normally go to stderr unmasked: they are routed here as well.
 
 Two output profiles, same content:
   generic  severity, message, time, logger, service, trace_id, span_id, trace_flags
@@ -17,6 +18,7 @@ import json
 import logging
 import os
 import sys
+import threading
 from datetime import datetime, timezone
 
 try:  # imported as part of a package (the folder was copied into a project)
@@ -130,15 +132,66 @@ class LocalTextFormatter(logging.Formatter):
         return redact_text(line, 20000)
 
 
+class SafeStreamHandler(logging.StreamHandler):
+    """StreamHandler whose failure report has no values in it.
+
+    The standard handleError() prints the raw message, its arguments and the traceback to stderr, so a wrong
+    placeholder such as log.info("%d", token) would write the token there."""
+
+    def handleError(self, record: logging.LogRecord) -> None:  # noqa: N802 (stdlib name)
+        if not logging.raiseExceptions:
+            return
+        exc_type = sys.exc_info()[0]
+        try:
+            report = logging.LogRecord(
+                "logging", logging.ERROR, record.pathname, record.lineno,
+                "log record dropped: %s while formatting or writing it (%s:%s)",
+                (exc_type.__name__ if exc_type else "error", record.filename, record.lineno), None, record.funcName)
+            self.stream.write(self.format(report) + self.terminator)
+            self.flush()
+        except Exception:  # noqa: BLE001 (closed stream, broken formatter: nothing safe is left to print)
+            pass
+
+
+def install_excepthooks() -> None:
+    """Send uncaught exceptions through the root logger, i.e. through the redaction.
+
+    The interpreter prints them to stderr itself, past every logger, and the text of a network error often contains
+    the full URL. Covers the main thread, threading.Thread and exceptions ignored in __del__ and callbacks.
+    The exit code stays 1. Not covered: sys.exit("text"), print(), multiprocessing children (call setup_logging()
+    in each child) and hooks that another library installs later and that print on their own.
+    """
+    log = logging.getLogger("uncaught")
+
+    def main_hook(exc_type, exc, tb):
+        if issubclass(exc_type, KeyboardInterrupt):
+            log.warning("interrupted")
+        else:
+            log.critical("uncaught exception", exc_info=(exc_type, exc, tb))
+
+    def thread_hook(args):
+        if args.exc_type is not SystemExit:  # the standard hook ignores it too
+            log.critical("uncaught exception in a thread", exc_info=(args.exc_type, args.exc_value, args.exc_traceback))
+
+    def unraisable_hook(args):
+        log.error("exception ignored by the interpreter", exc_info=(args.exc_type, args.exc_value, args.exc_traceback))
+
+    sys.excepthook = main_hook
+    threading.excepthook = thread_hook
+    sys.unraisablehook = unraisable_hook
+
+
 def setup_logging(service_name: str = DEFAULT_SERVICE, level: int = logging.INFO,
                   json_mode: bool | None = None, profile: str | None = None,
-                  register_env: bool = True) -> logging.Logger:
+                  register_env: bool = True, capture_uncaught: bool = True) -> logging.Logger:
     """Install the formatter on the root logger (stdout), so library logs are masked too.
 
     json_mode=None -> JSON on Cloud Run/GKE/containers with JSON_LOGGING=1 (K_SERVICE / KUBERNETES_SERVICE_HOST /
     JSON_LOGGING), readable text locally. profile: see the module docstring.
     register_env=True -> values of env vars named like *_KEY/*_TOKEN/*SECRET*/*PASSWORD* are masked by exact match,
     which also covers keys with no recognizable format (RapidAPI, Exa, webhook secrets).
+    capture_uncaught=True -> install_excepthooks(). It replaces the current hooks: call setup_logging() before an
+    error tracker that adds its own hook, or pass False and make sure that tracker masks secrets.
 
     uvicorn and gunicorn: they configure the "uvicorn", "uvicorn.error", "uvicorn.access" (and gunicorn.*) loggers
     with their own plain-text handlers and propagate=False before your module is imported, so a root-logger-only
@@ -154,7 +207,7 @@ def setup_logging(service_name: str = DEFAULT_SERVICE, level: int = logging.INFO
                          or os.getenv("JSON_LOGGING", "").lower() in ("1", "true", "yes"))
     if register_env:
         register_env_secrets()
-    handler = logging.StreamHandler(sys.stdout)
+    handler = SafeStreamHandler(sys.stdout)
     handler.setFormatter(JsonFormatter(profile=profile, service_name=service_name) if json_mode else LocalTextFormatter())
     root = logging.getLogger()
     root.setLevel(level)
@@ -166,4 +219,6 @@ def setup_logging(service_name: str = DEFAULT_SERVICE, level: int = logging.INFO
         server_logger.handlers = []
         server_logger.propagate = True
     logging.captureWarnings(True)  # warnings.warn(...) becomes a JSON record instead of a raw stderr line
+    if capture_uncaught:
+        install_excepthooks()
     return root

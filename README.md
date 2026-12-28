@@ -152,8 +152,8 @@ the event table, setup per profile, the leak channels and a ready prompt for a c
   Full table in [`SKILL.md`](SKILL.md#what-is-recorded).
 - **Metadata by default:** names, sizes, shapes, durations, token counts. Texts only with `AUDIT_CONTENT=redacted`.
 - **Redaction at one choke point** for logs and spans: API keys and tokens of common providers, JWT, passwords in
-  URLs, emails, phone numbers, card numbers, IBAN. Library logs (httpx) and server access lines (uvicorn, gunicorn)
-  go through the same formatter.
+  URLs, tokens in URL paths (bot APIs, Slack and Discord webhooks), emails, phone numbers, card numbers, IBAN. Library
+  logs (httpx), server access lines (uvicorn, gunicorn) and uncaught exceptions go through the same formatter.
 - **Never put a key into a URL or a tool result.** The skill keeps it out of logs and spans, but not out of what the
   model sees, and Cloud Run's own request log keeps the raw URL. Send keys in headers.
 
@@ -177,6 +177,8 @@ the event table, setup per profile, the leak channels and a ready prompt for a c
 - Redaction is pattern and key-name based: a safety net, not a guarantee. Keep secrets out of URLs and tool results.
 - On Google Cloud, the platform's own request log and the Cloud Run platform span keep the raw URL and cannot be masked
   by the app: send keys in headers (details in `references/gcp-profile.md`).
+- Not masked: `print()`, `sys.exit("text")`, and crashes of `multiprocessing` children that did not call
+  `setup_logging()` themselves.
 - Invariants need rules you write for your system. The skill ships a few generic ones.
 - Not a pip package yet: you copy `references/` into your project.
 
