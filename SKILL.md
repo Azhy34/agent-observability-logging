@@ -135,10 +135,12 @@ setup_tracing("my-agent")                  # TracerProvider; exporter by profile
 | Library and server logs | httpx: `HTTP Request: GET ...&key=AIza...`; uvicorn access line | same formatter on the root logger, httpx at WARNING, server loggers re-routed |
 | Spans (framework) | ADK stores tool results and prompts in `gcp.vertex.agent.*` | `apply_prod_privacy_defaults()` |
 | Spans (auto-instrumentation) | `http.url` / `url.query` with `?key=...`, `exception.message` | `RedactingSpanExporter` around every exporter `setup_tracing()` installs |
-| Unknown formats | keys with no recognizable prefix | `register_env_secrets()`: exact values of `*_KEY` / `*_TOKEN` / `*SECRET*` env vars |
+| Secrets in the URL path | a network error with `url: /bot<token>/sendMessage`, Slack and Discord webhook URLs | patterns that match inside a path and after percent-escapes (`%3A`, `%3D`) |
+| Crashes, past every logger | the interpreter prints an uncaught exception to stderr; `logging` prints the raw arguments of a badly formatted call | `setup_logging()` installs exception hooks and a handler whose failure report has no values |
+| Unknown formats | keys with no recognizable prefix | `register_env_secrets()`: exact values of `*_KEY` / `*_TOKEN` / `*SECRET*` env vars, also percent-encoded; `register_secret_values()` for secrets from a secret manager or a file |
 
 **Masked:** PEM private keys, JWT, Google API keys, Google OAuth tokens, Telegram bot tokens, OpenAI/Anthropic keys,
-GitHub tokens, AWS access keys, Slack tokens, `Authorization: Bearer|Basic`, passwords in URLs, secrets in query
+GitHub tokens, AWS access keys, Slack tokens, Slack and Discord webhook URLs, `Authorization: Bearer|Basic`, passwords in URLs, secrets in query
 strings, `key=value` pairs; PII: email, phone numbers with `+`, card numbers (Luhn-checked), IBAN. Values under keys
 such as `api_key`, `token`, `password`, `authorization`, `cookie` are masked whatever their type. Unknown objects
 (sessions, tool contexts, API clients) become `<TypeName>`: `str(obj)` is never called.
@@ -147,6 +149,16 @@ such as `api_key`, `token`, `password`, `authorization`, `cookie` are masked wha
 **Never put a key into a URL or into a tool result.** Whatever a tool returns goes into the model context, the session
 state and, unless disabled, the spans. The skill keeps such values out of logs and spans; it cannot remove them from what
 the model sees. Send keys in headers, and resolve key-bearing URLs on the backend before returning them.
+
+**Every new external API, webhook or SDK: three checks.** Do not rely on a pattern for each vendor.
+1. *Where does the credential travel?* Header, body, query string or URL path. Some APIs require it in the path, so a
+   plain connection error contains it. Register its value (env var name or `register_secret_values()`).
+2. *What does a failure print?* HTTP libraries put the full URL into `ConnectionError` and timeout messages. Log
+   `type(exc).__name__` and the HTTP status, or pass the text through `redact_text(str(exc))`.
+3. *Prove it with a canary.* In a test, make the call fail with a fake credential and assert that the value is in none
+   of: the log, stdout, stderr, exported spans.
+
+If a real token has already reached a log, revoke it: deleting the log lines is not enough.
 
 For tools outside ADK, `@trace_tool` ([references/tracer_tool_decorator.py](references/tracer_tool_decorator.py)) creates
 one OpenTelemetry span per call (GenAI semantic conventions, sync and async, arguments and result as shapes only).
@@ -205,6 +217,7 @@ Use the agent-observability-logging skill.
 3. Add the audit layer: AuditPlugin for Google ADK, AuditLog context managers for a custom loop. Do not change business logic.
 4. Define invariants for the rules the prompts rely on (who answers last, which tool must run, loop limits).
 5. Keep AUDIT_CONTENT unset in production. Never put keys in URLs or tool results; send them in headers.
+   For every external API add a test: a failed call with a fake credential must not show it in logs, stdout, stderr or spans.
 6. Run scripts/check_audit.py, scripts/check_redaction.py and, for ADK, scripts/check_adk_adapter.py: all must exit 0.
 7. Run the app once and pipe its output through scripts/validate_log_line.py and scripts/turn_timeline.py.
 ```

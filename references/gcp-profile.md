@@ -73,6 +73,18 @@ gcloud logging metrics create leaked-google-api-keys \
 
 If it fires, rotate the key in Secret Manager.
 
+## Running outside Google Cloud (a VPS, your own Docker host)
+
+- Do not put a key that can read logs on an exposed server. Use two service accounts: a **writer** on the server
+  (`roles/logging.logWriter`, `roles/cloudtrace.agent`) and a **reader** used only from your machine or CI
+  (`roles/logging.viewer`, `roles/cloudtrace.user`). A stolen writer key cannot read the log history.
+- Mount the key file read-only, `chmod 600`, and keep it out of the image.
+- Set `JSON_LOGGING=1` and `LOG_PROFILE=gcp`: neither is detected outside Cloud Run.
+- `docker stop` sends SIGTERM, and Python then exits without flushing buffered spans. Handle SIGTERM and call
+  `force_flush()` on the tracer provider.
+
+This section is guidance, it is not covered by the self-tests.
+
 ## Logs-based metrics, dashboards and load tests
 
 ```bash
